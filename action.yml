@@ -1,0 +1,41 @@
+name: 'ESLint v9/v10 Streaming SARIF 2.1.0 Formatter'
+description: 'Convert ESLint v9 & v10 JSON results into validated OASIS SARIF 2.1.0 without V8 JSON.stringify OOM crashes.'
+author: 'vovanmix-oss'
+branding:
+  icon: 'shield'
+  color: 'blue'
+inputs:
+  eslint-json:
+    description: 'Path to ESLint JSON report (eslint -f json)'
+    required: true
+  output:
+    description: 'Output SARIF 2.1.0 file path'
+    required: false
+    default: 'eslint-results.sarif'
+  annotations:
+    description: 'Emit GitHub Actions workflow annotations'
+    required: false
+    default: 'false'
+  fail-on:
+    description: 'Fail threshold: none, warning, or error'
+    required: false
+    default: 'none'
+runs:
+  using: 'composite'
+  steps:
+    - name: Convert ESLint JSON to SARIF 2.1.0
+      shell: bash
+      env:
+        ESN_IN: ${{ inputs.eslint-json }}
+        ESN_OUT: ${{ inputs.output }}
+        ESN_ANN: ${{ inputs.annotations }}
+        ESN_FAIL: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
+          npm --prefix "${{ github.action_path }}" run build --silent
+        fi
+        ARGS=("$ESN_IN" "-o" "$ESN_OUT" "--validate" "--fail-on" "$ESN_FAIL")
+        [ "$ESN_ANN" = "true" ] && ARGS+=("--annotations")
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
