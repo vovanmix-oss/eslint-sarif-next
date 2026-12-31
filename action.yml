@@ -32,10 +32,6 @@ runs:
         ESN_FAIL: ${{ inputs.fail-on }}
       run: |
         set -euo pipefail
-        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
-          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
-          npm --prefix "${{ github.action_path }}" run build --silent
-        fi
         ARGS=("$ESN_IN" "-o" "$ESN_OUT" "--validate" "--fail-on" "$ESN_FAIL")
         [ "$ESN_ANN" = "true" ] && ARGS+=("--annotations")
-        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
+        node "${{ github.action_path }}/action/cli.mjs" "${ARGS[@]}"
