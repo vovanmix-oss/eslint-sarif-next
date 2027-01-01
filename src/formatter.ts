@@ -86,8 +86,8 @@ function convertFix(
                   startColumn: s.column,
                   endLine: e.line,
                   endColumn: e.column,
-                  charOffset: startOff,
-                  charLength: Math.max(0, endOff - startOff),
+                  charOffset: Math.max(0, startOff),
+                  charLength: Math.max(0, endOff - Math.max(0, startOff)),
                 },
                 insertedContent: { text: fix.text },
               },
@@ -106,8 +106,8 @@ function convertFix(
           replacements: [
             {
               deletedRegion: {
-                charOffset: startOff,
-                charLength: Math.max(0, endOff - startOff),
+                charOffset: Math.max(0, startOff),
+                charLength: Math.max(0, endOff - Math.max(0, startOff)),
               },
               insertedContent: { text: fix.text },
             },
@@ -164,8 +164,9 @@ export function convertMessageToSarifResult(
   const startLine = msg.line && msg.line >= 1 ? msg.line : undefined;
   const startColumn = msg.column && msg.column >= 1 ? msg.column : undefined;
   const endLine = msg.endLine && startLine && msg.endLine >= startLine ? msg.endLine : undefined;
+  const sameLine = !endLine || !startLine || endLine === startLine;
   const endColumn =
-    msg.endColumn && msg.endColumn >= 1 && (!endLine || !startLine || endLine > startLine || !startColumn || msg.endColumn >= startColumn)
+    msg.endColumn && msg.endColumn >= 1 && (!sameLine || !startColumn || msg.endColumn >= startColumn)
       ? msg.endColumn
       : undefined;
 

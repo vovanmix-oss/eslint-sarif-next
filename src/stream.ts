@@ -35,7 +35,9 @@ export async function streamEslintToSarif(
 ): Promise<{ resultCount: number; errorCount: number; warningCount: number; hasFatal: boolean }> {
   const cwd = options.cwd ?? process.cwd();
   const envIgnoreSuppressed = /^(true|1)$/i.test(process.env['SARIF_ESLINT_IGNORE_SUPPRESSED'] ?? '');
+  const envEmbed = process.env['SARIF_ESLINT_EMBED'];
   const includeSuppressed = options.includeSuppressed ?? !envIgnoreSuppressed;
+  const embedSnippets = envEmbed !== undefined ? !/^(false|0)$/i.test(envEmbed) : true;
   const rulesMap = new Map<string, SarifReportingDescriptor>();
   const ruleIndexMap = new Map<string, number>();
 
@@ -62,7 +64,8 @@ export async function streamEslintToSarif(
 
   for await (const fileRes of results) {
     const uri = normalizeArtifactUri(fileRes.filePath, cwd);
-    const lineStarts = fileRes.source !== undefined ? buildLineStartsLocal(fileRes.source) : undefined;
+    const effectiveSource = embedSnippets ? fileRes.source : undefined;
+    const lineStarts = effectiveSource !== undefined ? buildLineStartsLocal(effectiveSource) : undefined;
     if ((fileRes.fatalErrorCount ?? 0) > 0) hasFatal = true;
 
     for (const msg of fileRes.messages) {
@@ -72,7 +75,7 @@ export async function streamEslintToSarif(
       if (level === 'error') errorCount++;
       else if (level === 'warning') warningCount++;
       const rIdx = ensureRule(ruleId, level);
-      const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, fileRes.source, lineStarts, false);
+      const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, effectiveSource, lineStarts, false);
       const prefix = resultCount === 0 ? '' : ',';
       await writeChunk(output, prefix + JSON.stringify(sarifRes));
       resultCount++;
@@ -83,7 +86,7 @@ export async function streamEslintToSarif(
         const ruleId = msg.ruleId ?? 'eslint/general';
         const level = severityToSarifLevel(msg.severity, msg.fatal);
         const rIdx = ensureRule(ruleId, level);
-        const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, fileRes.source, lineStarts, true);
+        const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, effectiveSource, lineStarts, true);
         const prefix = resultCount === 0 ? '' : ',';
         await writeChunk(output, prefix + JSON.stringify(sarifRes));
         resultCount++;

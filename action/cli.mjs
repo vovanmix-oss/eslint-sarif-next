@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { createWriteStream } from "node:fs";
+import { createWriteStream, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // node_modules/ci-report-kit/dist/fingerprint.js
 var FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325n;
@@ -469,8 +472,8 @@ function convertFix(uri, fix, source, lineStarts) {
                   startColumn: s.column,
                   endLine: e.line,
                   endColumn: e.column,
-                  charOffset: startOff,
-                  charLength: Math.max(0, endOff - startOff)
+                  charOffset: Math.max(0, startOff),
+                  charLength: Math.max(0, endOff - Math.max(0, startOff))
                 },
                 insertedContent: { text: fix.text }
               }
@@ -489,8 +492,8 @@ function convertFix(uri, fix, source, lineStarts) {
           replacements: [
             {
               deletedRegion: {
-                charOffset: startOff,
-                charLength: Math.max(0, endOff - startOff)
+                charOffset: Math.max(0, startOff),
+                charLength: Math.max(0, endOff - Math.max(0, startOff))
               },
               insertedContent: { text: fix.text }
             }
@@ -533,7 +536,8 @@ function convertMessageToSarifResult(msg, uri, ruleIndex, source, lineStarts, is
   const startLine = msg.line && msg.line >= 1 ? msg.line : void 0;
   const startColumn = msg.column && msg.column >= 1 ? msg.column : void 0;
   const endLine = msg.endLine && startLine && msg.endLine >= startLine ? msg.endLine : void 0;
-  const endColumn = msg.endColumn && msg.endColumn >= 1 && (!endLine || !startLine || endLine > startLine || !startColumn || msg.endColumn >= startColumn) ? msg.endColumn : void 0;
+  const sameLine = !endLine || !startLine || endLine === startLine;
+  const endColumn = msg.endColumn && msg.endColumn >= 1 && (!sameLine || !startColumn || msg.endColumn >= startColumn) ? msg.endColumn : void 0;
   const lineSnippet = getSourceLine(source, lineStarts, startLine);
   const fpBasis = lineSnippet ?? `${uri}:${startLine ?? 0}:${msg.message}`;
   const fp = computeLineFingerprint({ lineContent: fpBasis, ruleId });
@@ -593,7 +597,9 @@ async function writeChunk(stream, chunk) {
 async function streamEslintToSarif(results, output, options = {}) {
   const cwd = options.cwd ?? process.cwd();
   const envIgnoreSuppressed = /^(true|1)$/i.test(process.env["SARIF_ESLINT_IGNORE_SUPPRESSED"] ?? "");
+  const envEmbed = process.env["SARIF_ESLINT_EMBED"];
   const includeSuppressed = options.includeSuppressed ?? !envIgnoreSuppressed;
+  const embedSnippets = envEmbed !== void 0 ? !/^(false|0)$/i.test(envEmbed) : true;
   const rulesMap = /* @__PURE__ */ new Map();
   const ruleIndexMap = /* @__PURE__ */ new Map();
   const ensureRule = (ruleId, level) => {
@@ -613,7 +619,8 @@ async function streamEslintToSarif(results, output, options = {}) {
   void offsetToLineColumn;
   for await (const fileRes of results) {
     const uri = normalizeArtifactUri(fileRes.filePath, cwd);
-    const lineStarts = fileRes.source !== void 0 ? buildLineStartsLocal(fileRes.source) : void 0;
+    const effectiveSource = embedSnippets ? fileRes.source : void 0;
+    const lineStarts = effectiveSource !== void 0 ? buildLineStartsLocal(effectiveSource) : void 0;
     if ((fileRes.fatalErrorCount ?? 0) > 0) hasFatal = true;
     for (const msg of fileRes.messages) {
       if (msg.fatal) hasFatal = true;
@@ -622,7 +629,7 @@ async function streamEslintToSarif(results, output, options = {}) {
       if (level === "error") errorCount++;
       else if (level === "warning") warningCount++;
       const rIdx = ensureRule(ruleId, level);
-      const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, fileRes.source, lineStarts, false);
+      const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, effectiveSource, lineStarts, false);
       const prefix = resultCount === 0 ? "" : ",";
       await writeChunk(output, prefix + JSON.stringify(sarifRes));
       resultCount++;
@@ -632,7 +639,7 @@ async function streamEslintToSarif(results, output, options = {}) {
         const ruleId = msg.ruleId ?? "eslint/general";
         const level = severityToSarifLevel(msg.severity, msg.fatal);
         const rIdx = ensureRule(ruleId, level);
-        const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, fileRes.source, lineStarts, true);
+        const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, effectiveSource, lineStarts, true);
         const prefix = resultCount === 0 ? "" : ",";
         await writeChunk(output, prefix + JSON.stringify(sarifRes));
         resultCount++;
@@ -660,75 +667,167 @@ async function readStdin() {
   }
   return Buffer.concat(chunks).toString("utf8");
 }
-async function runCli(argv) {
+function normalizeArgv(argv) {
+  const out = [];
+  for (const arg of argv) {
+    if (arg.startsWith("--") && arg.includes("=")) {
+      const eq = arg.indexOf("=");
+      out.push(arg.slice(0, eq), arg.slice(eq + 1));
+    } else if (arg.startsWith("-o=")) {
+      out.push("-o", arg.slice(3));
+    } else {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+async function runCli(rawArgv) {
+  const argv = normalizeArgv(rawArgv);
   let inputPath = "-";
   let outputPath = "-";
   let cwd = process.cwd();
   let validate = false;
   let annotations = false;
+  let asJson = false;
   let failOn = "none";
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "-h" || arg === "--help") {
-      process.stdout.write(
-        "Usage: eslint-sarif-next <eslint-json|-> [-o <out.sarif|->] [--cwd <dir>] [--validate] [--annotations] [--fail-on none|warning|error]\n"
-      );
-      return 0;
-    } else if (arg === "-o" || arg === "--output") {
-      outputPath = argv[++i] ?? "-";
-    } else if (arg === "--cwd") {
-      cwd = argv[++i] ?? cwd;
-    } else if (arg === "--validate") {
-      validate = true;
-    } else if (arg === "--annotations") {
-      annotations = true;
-    } else if (arg === "--fail-on") {
-      const val = argv[++i];
-      if (val === "none" || val === "warning" || val === "error") failOn = val;
-    } else if (!arg.startsWith("-")) {
-      inputPath = arg;
+  try {
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i];
+      if (arg === "-h" || arg === "--help") {
+        process.stdout.write(
+          "Usage: eslint-sarif-next <eslint-json|-> [-o <out.sarif|->] [--cwd <dir>] [--validate] [--annotations] [--json] [--fail-on none|warning|error]\n"
+        );
+        return 0;
+      } else if (arg === "-o" || arg === "--output") {
+        const next = argv[++i];
+        if (!next) throw new Error(`Flag ${arg} requires a value`);
+        outputPath = next;
+      } else if (arg === "--cwd") {
+        const next = argv[++i];
+        if (!next) throw new Error("Flag --cwd requires a directory path");
+        cwd = next;
+      } else if (arg === "--validate") {
+        validate = true;
+      } else if (arg === "--annotations") {
+        annotations = true;
+      } else if (arg === "--json") {
+        asJson = true;
+      } else if (arg === "--fail-on") {
+        const val = argv[++i];
+        if (val !== "none" && val !== "warning" && val !== "error") {
+          throw new Error(`Invalid --fail-on value "${String(val)}"; expected none, warning, or error`);
+        }
+        failOn = val;
+      } else if (arg.startsWith("-") && arg !== "-") {
+        throw new Error(`Unknown flag "${arg}"`);
+      } else {
+        inputPath = arg;
+      }
     }
-  }
-  const rawJson = inputPath === "-" ? await readStdin() : await readFile(inputPath, "utf8");
-  const parsed = JSON.parse(rawJson);
-  if (!Array.isArray(parsed)) {
-    process.stderr.write("Error: ESLint JSON input must be an array of LintResult objects.\n");
+    const rawJson = inputPath === "-" ? await readStdin() : await readFile(inputPath, "utf8");
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) {
+      process.stderr.write("Error: ESLint JSON input must be an array of LintResult objects.\n");
+      return 2;
+    }
+    const results = parsed;
+    if (outputPath === "-") {
+      if (validate) {
+        const chunks = [];
+        const memSink = new Writable({
+          write(chunk, _enc, cb) {
+            chunks.push(chunk.toString("utf8"));
+            cb();
+          }
+        });
+        const stats3 = await streamEslintToSarif(results, memSink, { cwd });
+        memSink.end();
+        await finished(memSink);
+        const sarifText = chunks.join("");
+        const sarifObj = JSON.parse(sarifText);
+        const v = validateSarifLog(sarifObj);
+        if (!v.valid) {
+          for (const err of v.errors) {
+            process.stderr.write(`SARIF Validation Error: ${JSON.stringify(err)}
+`);
+          }
+          return 2;
+        }
+        process.stdout.write(sarifText);
+        if (failOn === "error" && stats3.errorCount > 0) return 1;
+        if (failOn === "warning" && (stats3.errorCount > 0 || stats3.warningCount > 0)) return 1;
+        return 0;
+      }
+      const stats2 = await streamEslintToSarif(results, process.stdout, { cwd });
+      if (failOn === "error" && stats2.errorCount > 0) return 1;
+      if (failOn === "warning" && (stats2.errorCount > 0 || stats2.warningCount > 0)) return 1;
+      return 0;
+    }
+    const ws = createWriteStream(outputPath, { encoding: "utf8" });
+    const stats = await streamEslintToSarif(results, ws, { cwd });
+    ws.end();
+    await finished(ws);
+    let valid;
+    if (validate || annotations) {
+      const sarifRaw = JSON.parse(await readFile(outputPath, "utf8"));
+      if (validate) {
+        const v = validateSarifLog(sarifRaw);
+        valid = v.valid;
+        if (!v.valid) {
+          if (asJson) {
+            process.stdout.write(
+              JSON.stringify({ outputPath, ...stats, valid: false, errors: v.errors }, null, 2) + "\n"
+            );
+          } else {
+            for (const err of v.errors) {
+              process.stderr.write(`SARIF Validation Error: ${JSON.stringify(err)}
+`);
+            }
+          }
+          return 2;
+        }
+      }
+      if (annotations && !asJson) {
+        for (const line of sarifToGitHubAnnotations(sarifRaw)) {
+          process.stdout.write(line + "\n");
+        }
+      }
+    }
+    if (asJson) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            outputPath,
+            resultCount: stats.resultCount,
+            errorCount: stats.errorCount,
+            warningCount: stats.warningCount,
+            hasFatal: stats.hasFatal,
+            ...valid !== void 0 ? { valid } : {}
+          },
+          null,
+          2
+        ) + "\n"
+      );
+    }
+    if (failOn === "error" && stats.errorCount > 0) return 1;
+    if (failOn === "warning" && (stats.errorCount > 0 || stats.warningCount > 0)) return 1;
+    return 0;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`eslint-sarif-next error: ${msg}
+`);
     return 2;
   }
-  const results = parsed;
-  if (outputPath === "-") {
-    const stats2 = await streamEslintToSarif(results, process.stdout, { cwd });
-    if (failOn === "error" && stats2.errorCount > 0) return 1;
-    if (failOn === "warning" && (stats2.errorCount > 0 || stats2.warningCount > 0)) return 1;
-    return 0;
-  }
-  const ws = createWriteStream(outputPath, { encoding: "utf8" });
-  const stats = await streamEslintToSarif(results, ws, { cwd });
-  ws.end();
-  await finished(ws);
-  if (validate || annotations) {
-    const sarifRaw = JSON.parse(await readFile(outputPath, "utf8"));
-    if (validate) {
-      const v = validateSarifLog(sarifRaw);
-      if (!v.valid) {
-        for (const err of v.errors) {
-          process.stderr.write(`SARIF Validation Error: ${JSON.stringify(err)}
-`);
-        }
-        return 2;
-      }
-    }
-    if (annotations) {
-      for (const line of sarifToGitHubAnnotations(sarifRaw)) {
-        process.stdout.write(line + "\n");
-      }
-    }
-  }
-  if (failOn === "error" && stats.errorCount > 0) return 1;
-  if (failOn === "warning" && (stats.errorCount > 0 || stats.warningCount > 0)) return 1;
-  return 0;
 }
-if (import.meta.url === `file://${process.argv[1]}`) {
+function isDirectCliExecution(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    return metaUrl === pathToFileURL(resolve(argv1)).href;
+  }
+}
+if (isDirectCliExecution(import.meta.url, process.argv[1])) {
   runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

@@ -162,3 +162,115 @@ test('CLI converts ESLint JSON file, validates SARIF, and enforces --fail-on exi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('omits invalid endColumn < startColumn on single-line findings without endLine and clamps negative fix offsets', () => {
+  const results: EslintLintResult[] = [
+    {
+      filePath: '/repo/src/edge.ts',
+      source: 'const x = 1;\n',
+      errorCount: 1,
+      warningCount: 0,
+      messages: [
+        {
+          ruleId: 'custom/rule',
+          severity: 2,
+          message: 'Bad column order',
+          line: 1,
+          column: 10,
+          endColumn: 4,
+          fix: { range: [-3, 5], text: 'let' },
+        },
+      ],
+    },
+  ];
+  const log = buildSarifFromEslint(results, { cwd: '/repo' });
+  const validation = validateSarifLog(log);
+  assert.equal(validation.valid, true, JSON.stringify(validation.errors));
+  const region = log.runs[0]?.results[0]?.locations?.[0]?.physicalLocation?.region;
+  assert.equal(region?.startColumn, 10);
+  assert.equal(region?.endColumn, undefined);
+  const delRegion = log.runs[0]?.results[0]?.fixes?.[0]?.artifactChanges[0]?.replacements[0]?.deletedRegion;
+  assert.equal(delRegion?.charOffset, 0);
+});
+
+test('streamEslintToSarif respects SARIF_ESLINT_EMBED=false', async () => {
+  const prev = process.env['SARIF_ESLINT_EMBED'];
+  process.env['SARIF_ESLINT_EMBED'] = 'false';
+  try {
+    const chunks: string[] = [];
+    const sink = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    await streamEslintToSarif(
+      [
+        {
+          filePath: '/repo/secret.ts',
+          source: 'const secret = "do-not-embed";\n',
+          errorCount: 1,
+          warningCount: 0,
+          messages: [{ ruleId: 'no-secret', severity: 2, message: 'Secret', line: 1, column: 1 }],
+        },
+      ],
+      sink,
+      { cwd: '/repo' },
+    );
+    sink.end();
+    await finished(sink);
+    const log = JSON.parse(chunks.join(''));
+    assert.equal(log.runs[0].results[0].locations[0].physicalLocation.region.snippet, undefined);
+  } finally {
+    if (prev === undefined) delete process.env['SARIF_ESLINT_EMBED'];
+    else process.env['SARIF_ESLINT_EMBED'] = prev;
+  }
+});
+
+test('CLI returns exit code 2 on unknown flags, invalid --fail-on, or malformed JSON and supports --json summary', async () => {
+  assert.equal(await runCli(['--unknown-flag']), 2);
+  assert.equal(await runCli(['--fail-on=bogus']), 2);
+
+  const dir = await mkdtemp(join(tmpdir(), 'esn-cli-'));
+  try {
+    const badFile = join(dir, 'bad.json');
+    await writeFile(badFile, '{not-json', 'utf8');
+    assert.equal(await runCli([badFile]), 2);
+
+    const goodFile = join(dir, 'good.json');
+    const outFile = join(dir, 'out.sarif');
+    await writeFile(
+      goodFile,
+      JSON.stringify([
+        {
+          filePath: join(dir, 'a.ts'),
+          errorCount: 0,
+          warningCount: 1,
+          messages: [{ ruleId: 'no-console', severity: 1, message: 'Warn', line: 1, column: 1 }],
+        },
+      ]),
+      'utf8',
+    );
+
+    const stdoutChunks: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      stdoutChunks.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    let code = 99;
+    try {
+      code = await runCli([goodFile, `-o=${outFile}`, `--cwd=${dir}`, '--validate', '--json', '--fail-on=error']);
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    assert.equal(code, 0);
+    const summary = JSON.parse(stdoutChunks.join(''));
+    assert.equal(summary.resultCount, 1);
+    assert.equal(summary.warningCount, 1);
+    assert.equal(summary.errorCount, 0);
+    assert.equal(summary.valid, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
