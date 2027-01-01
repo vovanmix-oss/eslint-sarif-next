@@ -34,7 +34,8 @@ export async function streamEslintToSarif(
   options: FormatSarifOptions = {},
 ): Promise<{ resultCount: number; errorCount: number; warningCount: number; hasFatal: boolean }> {
   const cwd = options.cwd ?? process.cwd();
-  const includeSuppressed = options.includeSuppressed ?? true;
+  const envIgnoreSuppressed = /^(true|1)$/i.test(process.env['SARIF_ESLINT_IGNORE_SUPPRESSED'] ?? '');
+  const includeSuppressed = options.includeSuppressed ?? !envIgnoreSuppressed;
   const rulesMap = new Map<string, SarifReportingDescriptor>();
   const ruleIndexMap = new Map<string, number>();
 

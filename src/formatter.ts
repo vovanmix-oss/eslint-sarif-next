@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import {
   SARIF_SCHEMA_URL,
   computeLineFingerprint,
@@ -222,7 +222,10 @@ export function buildSarifFromEslint(
   options: FormatSarifOptions = {},
 ): SarifLog {
   const cwd = options.cwd ?? process.cwd();
-  const includeSuppressed = options.includeSuppressed ?? true;
+  const envIgnoreSuppressed = /^(true|1)$/i.test(process.env['SARIF_ESLINT_IGNORE_SUPPRESSED'] ?? '');
+  const envEmbed = process.env['SARIF_ESLINT_EMBED'];
+  const includeSuppressed = options.includeSuppressed ?? !envIgnoreSuppressed;
+  const embedSnippets = envEmbed !== undefined ? !/^(false|0)$/i.test(envEmbed) : true;
   const rulesMap = new Map<string, SarifReportingDescriptor>();
   const ruleIndexMap = new Map<string, number>();
   const sarifResults: SarifResult[] = [];
@@ -240,7 +243,9 @@ export function buildSarifFromEslint(
   for (const fileRes of results) {
     const uri = normalizeArtifactUri(fileRes.filePath, cwd);
     let resolvedSource = fileRes.source;
-    if (resolvedSource === undefined && (options.readSourceFromDisk ?? true) && fileRes.filePath && existsSync(fileRes.filePath)) {
+    if (!embedSnippets) {
+      resolvedSource = undefined;
+    } else if (resolvedSource === undefined && (options.readSourceFromDisk ?? true) && fileRes.filePath && existsSync(fileRes.filePath)) {
       try {
         resolvedSource = readFileSync(fileRes.filePath, 'utf8');
       } catch {
@@ -292,13 +297,39 @@ export function buildSarifFromEslint(
  * Default export matching ESLint v8, v9, and v10 Formatter signature:
  * `formatter(results, context)` -> SARIF JSON string.
  */
+export function renderEslintSarifStepSummary(log: SarifLog): string {
+  const run = log.runs[0];
+  const results = run?.results ?? [];
+  const errors = results.filter((r) => r.level === 'error' && !r.suppressions?.length).length;
+  const warnings = results.filter((r) => r.level === 'warning' && !r.suppressions?.length).length;
+  const suppressed = results.filter((r) => (r.suppressions?.length ?? 0) > 0).length;
+  return [
+    '<!-- vovanmix-oss:eslint-sarif-next -->',
+    '### ESLint SARIF 2.1.0 Summary (`eslint-sarif-next`)',
+    '',
+    '| Errors | Warnings | Suppressed | Total SARIF Results |',
+    '| ---: | ---: | ---: | ---: |',
+    `| ${errors} | ${warnings} | ${suppressed} | ${results.length} |`,
+    '',
+  ].join('\n');
+}
+
 export default function eslintSarifFormatter(
   results: readonly EslintLintResult[],
   context?: EslintFormatterContext,
 ): string {
+  const compact = /^(true|1)$/i.test(process.env['SARIF_ESLINT_COMPACT'] ?? '');
   const log = buildSarifFromEslint(results, {
     cwd: context?.cwd,
     rulesMeta: context?.rulesMeta,
   });
-  return JSON.stringify(log, null, 2);
+  const summaryPath = process.env['GITHUB_STEP_SUMMARY'];
+  if (summaryPath) {
+    try {
+      writeFileSync(summaryPath, renderEslintSarifStepSummary(log), { encoding: 'utf8', flag: 'a' });
+    } catch {
+      // ignore summary write errors in restricted sandboxes
+    }
+  }
+  return compact ? JSON.stringify(log) : JSON.stringify(log, null, 2);
 }

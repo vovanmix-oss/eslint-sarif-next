@@ -1,6 +1,6 @@
 {
   "name": "eslint-sarif-next",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-eslint-dependency ESLint v9 & v10 flat-config SARIF 2.1.0 formatter and streaming monorepo writer built on ci-report-kit.",
   "license": "MIT",
   "author": "vovanmix",

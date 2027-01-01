@@ -5,7 +5,7 @@ import { createWriteStream } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { finished } from "node:stream/promises";
 
-// ../_tools/node_modules/ci-report-kit/dist/fingerprint.js
+// node_modules/ci-report-kit/dist/fingerprint.js
 var FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325n;
 var FNV_PRIME_64 = 0x100000001b3n;
 var MASK_64 = 0xffffffffffffffffn;
@@ -73,7 +73,7 @@ function encodeUriSegment(segment) {
   return encodeURIComponent(raw).replace(/%3A/gi, ":").replace(/%40/gi, "@");
 }
 
-// ../_tools/node_modules/ci-report-kit/dist/sarif.js
+// node_modules/ci-report-kit/dist/sarif.js
 var SARIF_SCHEMA_URL = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
 var VALID_LEVELS = /* @__PURE__ */ new Set(["error", "warning", "note", "none"]);
 var VALID_KINDS = /* @__PURE__ */ new Set(["notApplicable", "pass", "fail", "review", "open", "informational"]);
@@ -592,7 +592,8 @@ async function writeChunk(stream, chunk) {
 }
 async function streamEslintToSarif(results, output, options = {}) {
   const cwd = options.cwd ?? process.cwd();
-  const includeSuppressed = options.includeSuppressed ?? true;
+  const envIgnoreSuppressed = /^(true|1)$/i.test(process.env["SARIF_ESLINT_IGNORE_SUPPRESSED"] ?? "");
+  const includeSuppressed = options.includeSuppressed ?? !envIgnoreSuppressed;
   const rulesMap = /* @__PURE__ */ new Map();
   const ruleIndexMap = /* @__PURE__ */ new Map();
   const ensureRule = (ruleId, level) => {
