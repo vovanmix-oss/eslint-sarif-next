@@ -16,6 +16,14 @@ npx eslint . -f eslint-sarif-next -o results.sarif
 npx eslint . -f json | npx eslint-sarif-next - -o results.sarif --validate
 ```
 
+## Reproducible 25,000-Finding Streaming Benchmark (`npm run verify:real`)
+
+Verify backpressure-safe 25,000-finding monorepo SARIF 2.1.0 streaming throughput and bounded heap usage locally in one command:
+
+```bash
+npm run build && npm run verify:real
+```
+
 ## License
 
 MIT
