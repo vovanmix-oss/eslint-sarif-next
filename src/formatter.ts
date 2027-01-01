@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs';
 import {
   SARIF_SCHEMA_URL,
   computeLineFingerprint,
@@ -238,7 +239,15 @@ export function buildSarifFromEslint(
 
   for (const fileRes of results) {
     const uri = normalizeArtifactUri(fileRes.filePath, cwd);
-    const lineStarts = fileRes.source !== undefined ? buildLineStarts(fileRes.source) : undefined;
+    let resolvedSource = fileRes.source;
+    if (resolvedSource === undefined && (options.readSourceFromDisk ?? true) && fileRes.filePath && existsSync(fileRes.filePath)) {
+      try {
+        resolvedSource = readFileSync(fileRes.filePath, 'utf8');
+      } catch {
+        resolvedSource = undefined;
+      }
+    }
+    const lineStarts = resolvedSource !== undefined ? buildLineStarts(resolvedSource) : undefined;
     if ((fileRes.fatalErrorCount ?? 0) > 0) hasFatal = true;
 
     for (const msg of fileRes.messages) {
@@ -246,7 +255,7 @@ export function buildSarifFromEslint(
       const ruleId = msg.ruleId ?? (msg.fatal ? PARSE_ERROR_RULE_ID : 'eslint/general');
       const level = severityToSarifLevel(msg.severity, msg.fatal);
       const rIdx = ensureRule(ruleId, level);
-      sarifResults.push(convertMessageToSarifResult(msg, uri, rIdx, fileRes.source, lineStarts, false));
+      sarifResults.push(convertMessageToSarifResult(msg, uri, rIdx, resolvedSource, lineStarts, false));
     }
 
     if (includeSuppressed && fileRes.suppressedMessages) {
@@ -254,7 +263,7 @@ export function buildSarifFromEslint(
         const ruleId = msg.ruleId ?? 'eslint/general';
         const level = severityToSarifLevel(msg.severity, msg.fatal);
         const rIdx = ensureRule(ruleId, level);
-        sarifResults.push(convertMessageToSarifResult(msg, uri, rIdx, fileRes.source, lineStarts, true));
+        sarifResults.push(convertMessageToSarifResult(msg, uri, rIdx, resolvedSource, lineStarts, true));
       }
     }
   }

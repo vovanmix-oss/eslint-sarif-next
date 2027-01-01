@@ -56,5 +56,7 @@ export interface FormatSarifOptions extends EslintFormatterContext {
   toolVersion?: string;
   informationUri?: string;
   includeSuppressed?: boolean;
+  /** Lazily read source files from disk when ESLint omits `result.source` so fingerprints stay line-shift-stable. */
+  readSourceFromDisk?: boolean;
   pretty?: boolean;
 }
