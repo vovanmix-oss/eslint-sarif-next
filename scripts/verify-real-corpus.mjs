@@ -1,7 +1,6 @@
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createWriteStream } from 'node:fs';
+import { createWriteStream, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -40,7 +39,10 @@ try {
   const heapBefore = process.memoryUsage().heapUsed;
   const t0 = performance.now();
   const ws = createWriteStream(outPath);
-  await streamEslintToSarif(generateMonorepoLintResults(500, 50), ws, { cwd: '/workspace', embedSource: false });
+  await streamEslintToSarif(generateMonorepoLintResults(500, 50), ws, {
+    cwd: '/workspace',
+    readSourceFromDisk: false,
+  });
   ws.end();
   await once(ws, 'finish');
   const elapsed = (performance.now() - t0).toFixed(2);
@@ -48,7 +50,9 @@ try {
   const parsed = JSON.parse(readFileSync(outPath, 'utf8'));
   assert.equal(parsed.version, '2.1.0');
   assert.equal(parsed.runs[0].results.length, 25_000);
-  console.log(`Streamed 25,000 ESLint findings across 500 monorepo files into valid SARIF 2.1.0 in ${elapsed} ms (net heap delta: ${heapDeltaMb} MB).`);
+  console.log(
+    `Streamed 25,000 ESLint findings across 500 monorepo files into valid SARIF 2.1.0 in ${elapsed} ms (net heap delta: ${heapDeltaMb} MB).`,
+  );
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

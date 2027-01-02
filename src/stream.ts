@@ -1,21 +1,17 @@
 import { once } from 'node:events';
 import type { Writable } from 'node:stream';
-import { SARIF_SCHEMA_URL, normalizeArtifactUri, type SarifLevel, type SarifReportingDescriptor } from 'ci-report-kit';
+import { SARIF_SCHEMA_URL, type SarifLevel, type SarifReportingDescriptor } from 'ci-report-kit';
 import {
+  buildLineStarts,
   convertMessageToSarifResult,
-  offsetToLineColumn,
+  lookupOwnRuleMeta,
+  normalizeEslintArtifactUri,
+  resolveEffectiveRuleId,
   ruleMetaToDescriptor,
+  safeReadTextSource,
   severityToSarifLevel,
 } from './formatter.js';
 import type { EslintLintResult, FormatSarifOptions } from './types.js';
-
-function buildLineStartsLocal(source: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < source.length; i++) {
-    if (source.charCodeAt(i) === 10) starts.push(i + 1);
-  }
-  return starts;
-}
 
 async function writeChunk(stream: Writable, chunk: string): Promise<void> {
   if (!stream.write(chunk)) {
@@ -26,7 +22,7 @@ async function writeChunk(stream: Writable, chunk: string): Promise<void> {
 /**
  * Streams an arbitrary-size array or async iterable of ESLint LintResults directly
  * to a Writable stream as valid OASIS SARIF 2.1.0 JSON without ever materializing
- * the full JSON string in V8 heap (eliminating JSON.stringify RangeError on large monorepos).
+ * the full output JSON string in V8 heap (eliminating JSON.stringify RangeError on large monorepos).
  */
 export async function streamEslintToSarif(
   results: Iterable<EslintLintResult> | AsyncIterable<EslintLintResult>,
@@ -38,6 +34,7 @@ export async function streamEslintToSarif(
   const envEmbed = process.env['SARIF_ESLINT_EMBED'];
   const includeSuppressed = options.includeSuppressed ?? !envIgnoreSuppressed;
   const embedSnippets = envEmbed !== undefined ? !/^(false|0)$/i.test(envEmbed) : true;
+  const readDisk = options.readSourceFromDisk ?? false;
   const rulesMap = new Map<string, SarifReportingDescriptor>();
   const ruleIndexMap = new Map<string, number>();
 
@@ -46,7 +43,7 @@ export async function streamEslintToSarif(
     if (existing !== undefined) return existing;
     const idx = rulesMap.size;
     ruleIndexMap.set(ruleId, idx);
-    rulesMap.set(ruleId, ruleMetaToDescriptor(ruleId, options.rulesMeta?.[ruleId], level));
+    rulesMap.set(ruleId, ruleMetaToDescriptor(ruleId, lookupOwnRuleMeta(options.rulesMeta, ruleId), level));
     return idx;
   };
 
@@ -59,18 +56,18 @@ export async function streamEslintToSarif(
   let warningCount = 0;
   let hasFatal = false;
 
-  // Touch offsetToLineColumn reference for tree-shaking cleanliness
-  void offsetToLineColumn;
-
   for await (const fileRes of results) {
-    const uri = normalizeArtifactUri(fileRes.filePath, cwd);
-    const effectiveSource = embedSnippets ? fileRes.source : undefined;
-    const lineStarts = effectiveSource !== undefined ? buildLineStartsLocal(effectiveSource) : undefined;
+    const uri = normalizeEslintArtifactUri(fileRes.filePath, cwd);
+    let effectiveSource = embedSnippets ? fileRes.source : undefined;
+    if (embedSnippets && effectiveSource === undefined && readDisk) {
+      effectiveSource = safeReadTextSource(fileRes.filePath);
+    }
+    const lineStarts = effectiveSource !== undefined ? buildLineStarts(effectiveSource) : undefined;
     if ((fileRes.fatalErrorCount ?? 0) > 0) hasFatal = true;
 
     for (const msg of fileRes.messages) {
       if (msg.fatal) hasFatal = true;
-      const ruleId = msg.ruleId ?? (msg.fatal ? 'eslint/fatal-parse-error' : 'eslint/general');
+      const ruleId = resolveEffectiveRuleId(msg);
       const level = severityToSarifLevel(msg.severity, msg.fatal);
       if (level === 'error') errorCount++;
       else if (level === 'warning') warningCount++;
@@ -83,7 +80,7 @@ export async function streamEslintToSarif(
 
     if (includeSuppressed && fileRes.suppressedMessages) {
       for (const msg of fileRes.suppressedMessages) {
-        const ruleId = msg.ruleId ?? 'eslint/general';
+        const ruleId = resolveEffectiveRuleId(msg);
         const level = severityToSarifLevel(msg.severity, msg.fatal);
         const rIdx = ensureRule(ruleId, level);
         const sarifRes = convertMessageToSarifResult(msg, uri, rIdx, effectiveSource, lineStarts, true);
@@ -101,8 +98,7 @@ export async function streamEslintToSarif(
     rules: Array.from(rulesMap.values()),
   };
   const invocations = [{ executionSuccessful: !hasFatal }];
-  const trailer = `],"tool":{"driver":${JSON.stringify(driver)}},"invocations":${JSON.stringify(invocations)}}]}
-`;
+  const trailer = `],"tool":{"driver":${JSON.stringify(driver)}},"invocations":${JSON.stringify(invocations)}}]}\n`;
   await writeChunk(output, trailer);
 
   return { resultCount, errorCount, warningCount, hasFatal };

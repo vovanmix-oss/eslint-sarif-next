@@ -5,6 +5,9 @@ Streaming OASIS SARIF 2.1.0 formatter for ESLint v8, v9, and v10 (drop-in replac
 ## Install
 - `npm install -D eslint-sarif-next`
 
+## ESLint Formatter Invocation
+- `npx eslint . -f ./node_modules/eslint-sarif-next/dist/index.js -o results.sarif`
+
 ## Programmatic API (`eslint-sarif-next`)
 - Default export `eslintSarifFormatter(results, context?) => string`: ESLint formatter returning SARIF 2.1.0 JSON.
 - `buildSarifFromEslint(results, options?) => SarifLog`: builds an OASIS SARIF 2.1.0 log with `rulesMeta`, autofixes, suppressions, and line fingerprints.
@@ -12,6 +15,6 @@ Streaming OASIS SARIF 2.1.0 formatter for ESLint v8, v9, and v10 (drop-in replac
 - `renderEslintSarifStepSummary(log) => string`: renders a GitHub Actions Markdown summary table.
 
 ## CLI (`eslint-sarif-next`)
-- `eslint-sarif-next <eslint-json|-> [-o <out.sarif|->] [--cwd <dir>] [--validate] [--annotations] [--json] [--fail-on none|warning|error]`
+- `eslint-sarif-next <eslint-json|-> [-o <out.sarif|->] [--cwd <dir>] [--validate] [--annotations] [--json] [--fail-on none|warning|error] [--version]`
 - Exit codes: `0` success, `1` `--fail-on` threshold exceeded, `2` usage/IO/JSON/SARIF validation error.
 - Environment variables: `SARIF_ESLINT_COMPACT`, `SARIF_ESLINT_EMBED`, `SARIF_ESLINT_IGNORE_SUPPRESSED`, `GITHUB_STEP_SUMMARY`.

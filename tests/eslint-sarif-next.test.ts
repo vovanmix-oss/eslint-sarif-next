@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
-import test from 'node:test';
+import { test } from 'vitest';
 import { validateSarifLog } from 'ci-report-kit';
 import formatter, { buildSarifFromEslint, streamEslintToSarif, type EslintLintResult } from '../src/index.js';
 import { runCli } from '../src/cli.js';

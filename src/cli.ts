@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 import { createWriteStream, realpathSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sarifToGitHubAnnotations, validateSarifLog } from 'ci-report-kit';
+import { ESLINT_SARIF_NEXT_VERSION } from './formatter.js';
 import { streamEslintToSarif } from './stream.js';
 import type { EslintLintResult } from './types.js';
 
-async function readStdin(): Promise<string> {
+async function readStreamText(input: NodeJS.ReadableStream): Promise<string> {
   const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
+  for await (const chunk of input) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
   }
   return Buffer.concat(chunks).toString('utf8');
@@ -32,15 +33,33 @@ function normalizeArgv(argv: readonly string[]): string[] {
   return out;
 }
 
-export async function runCli(rawArgv: readonly string[]): Promise<number> {
+export async function runCli(
+  rawArgv: readonly string[],
+  io?: { stdin?: NodeJS.ReadableStream },
+): Promise<number> {
   const argv = normalizeArgv(rawArgv);
+  if (argv.includes('--version') || argv.includes('-v')) {
+    process.stdout.write(`${ESLINT_SARIF_NEXT_VERSION}\n`);
+    return 0;
+  }
+
   let inputPath = '-';
+  let sawInputArg = false;
   let outputPath = '-';
   let cwd = process.cwd();
   let validate = false;
   let annotations = false;
   let asJson = false;
   let failOn: 'none' | 'warning' | 'error' = 'none';
+
+  const emitCliError = (msg: string, extra?: Record<string, unknown>): number => {
+    if (asJson || argv.includes('--json')) {
+      process.stdout.write(JSON.stringify({ valid: false, error: msg, ...extra }, null, 2) + '\n');
+    } else {
+      process.stderr.write(`eslint-sarif-next error: ${msg}\n`);
+    }
+    return 2;
+  };
 
   try {
     for (let i = 0; i < argv.length; i++) {
@@ -73,15 +92,23 @@ export async function runCli(rawArgv: readonly string[]): Promise<number> {
       } else if (arg.startsWith('-') && arg !== '-') {
         throw new Error(`Unknown flag "${arg}"`);
       } else {
+        if (sawInputArg) {
+          throw new Error(`Unexpected extra positional argument "${arg}"`);
+        }
         inputPath = arg;
+        sawInputArg = true;
       }
     }
 
-    const rawJson = inputPath === '-' ? await readStdin() : await readFile(inputPath, 'utf8');
+    if (outputPath === '-' && (asJson || annotations)) {
+      throw new Error('--json and --annotations require -o <out.sarif> so stdout is not mixed with raw SARIF');
+    }
+
+    const rawJson =
+      inputPath === '-' ? await readStreamText(io?.stdin ?? process.stdin) : await readFile(inputPath, 'utf8');
     const parsed: unknown = JSON.parse(rawJson);
     if (!Array.isArray(parsed)) {
-      process.stderr.write('Error: ESLint JSON input must be an array of LintResult objects.\n');
-      return 2;
+      return emitCliError('ESLint JSON input must be an array of LintResult objects.');
     }
     const results = parsed as EslintLintResult[];
 
@@ -101,10 +128,7 @@ export async function runCli(rawArgv: readonly string[]): Promise<number> {
         const sarifObj = JSON.parse(sarifText);
         const v = validateSarifLog(sarifObj);
         if (!v.valid) {
-          for (const err of v.errors) {
-            process.stderr.write(`SARIF Validation Error: ${JSON.stringify(err)}\n`);
-          }
-          return 2;
+          return emitCliError(`SARIF validation failed: ${JSON.stringify(v.errors)}`);
         }
         process.stdout.write(sarifText);
         if (failOn === 'error' && stats.errorCount > 0) return 1;
@@ -118,33 +142,29 @@ export async function runCli(rawArgv: readonly string[]): Promise<number> {
       return 0;
     }
 
+    await mkdir(dirname(resolve(outputPath)), { recursive: true });
     const ws = createWriteStream(outputPath, { encoding: 'utf8' });
     const stats = await streamEslintToSarif(results, ws, { cwd });
     ws.end();
     await finished(ws);
 
     let valid: boolean | undefined;
+    let annotationLines: string[] | undefined;
     if (validate || annotations) {
       const sarifRaw = JSON.parse(await readFile(outputPath, 'utf8'));
       if (validate) {
         const v = validateSarifLog(sarifRaw);
         valid = v.valid;
         if (!v.valid) {
-          if (asJson) {
-            process.stdout.write(
-              JSON.stringify({ outputPath, ...stats, valid: false, errors: v.errors }, null, 2) + '\n',
-            );
-          } else {
-            for (const err of v.errors) {
-              process.stderr.write(`SARIF Validation Error: ${JSON.stringify(err)}\n`);
-            }
-          }
-          return 2;
+          return emitCliError('SARIF validation failed', { outputPath, ...stats, errors: v.errors });
         }
       }
-      if (annotations && !asJson) {
-        for (const line of sarifToGitHubAnnotations(sarifRaw)) {
-          process.stdout.write(line + '\n');
+      if (annotations) {
+        annotationLines = sarifToGitHubAnnotations(sarifRaw);
+        if (!asJson) {
+          for (const line of annotationLines) {
+            process.stdout.write(line + '\n');
+          }
         }
       }
     }
@@ -159,6 +179,7 @@ export async function runCli(rawArgv: readonly string[]): Promise<number> {
             warningCount: stats.warningCount,
             hasFatal: stats.hasFatal,
             ...(valid !== undefined ? { valid } : {}),
+            ...(annotationLines !== undefined ? { annotations: annotationLines } : {}),
           },
           null,
           2,
@@ -171,11 +192,11 @@ export async function runCli(rawArgv: readonly string[]): Promise<number> {
     return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`eslint-sarif-next error: ${msg}\n`);
-    return 2;
+    return emitCliError(msg);
   }
 }
 
+/* v8 ignore start */
 function isDirectCliExecution(metaUrl: string, argv1: string | undefined): boolean {
   if (!argv1) return false;
   try {
@@ -190,3 +211,4 @@ if (isDirectCliExecution(import.meta.url, process.argv[1])) {
     process.exitCode = code;
   });
 }
+/* v8 ignore stop */

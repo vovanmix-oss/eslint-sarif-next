@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { posix } from 'node:path';
 import {
   SARIF_SCHEMA_URL,
   computeLineFingerprint,
-  normalizeArtifactUri,
   type SarifFix,
   type SarifLevel,
   type SarifLog,
@@ -16,12 +16,109 @@ import type {
   EslintLintMessage,
   EslintLintResult,
   EslintRuleMetaData,
+  EslintSuggestionInfo,
   FormatSarifOptions,
 } from './types.js';
 
-const PARSE_ERROR_RULE_ID = 'eslint/fatal-parse-error';
+export const ESLINT_SARIF_NEXT_VERSION = '0.1.2';
+export const PARSE_ERROR_RULE_ID = 'eslint/fatal-parse-error';
+const MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024;
 
-function buildLineStarts(source: string): number[] {
+function toPosixNormalized(rawPath: string): { root: string; path: string } {
+  let s = rawPath.trim();
+  if (s.toLowerCase().startsWith('file://')) {
+    try {
+      const u = new URL(s);
+      s = decodeURIComponent(u.pathname);
+      if (/^\/[A-Za-z]:\//.test(s)) s = s.slice(1);
+    } catch {
+      // keep raw string
+    }
+  }
+  s = s.replace(/\\/g, '/');
+  // UNC share `//server/share/...`
+  const unc = /^\/\/([^/]+\/[^/]+)(\/.*)?$/.exec(s);
+  if (unc) {
+    const root = `//${unc[1]!.toLowerCase()}`;
+    const rest = posix.normalize(unc[2] || '/');
+    return { root, path: rest };
+  }
+  // Windows drive `C:/...`
+  const win = /^([A-Za-z]):(\/.*)?$/.exec(s);
+  if (win) {
+    const root = `${win[1]!.toLowerCase()}:`;
+    const rest = posix.normalize(win[2] || '/');
+    return { root, path: rest };
+  }
+  if (s.startsWith('/')) {
+    return { root: '/', path: posix.normalize(s) };
+  }
+  return { root: '', path: posix.normalize(s) };
+}
+
+function encodePathSegments(relPosix: string): string {
+  return relPosix
+    .split('/')
+    .filter((seg) => seg.length > 0 && seg !== '.')
+    .map((seg) => (seg === '..' ? '..' : encodeURIComponent(seg)))
+    .join('/');
+}
+
+/**
+ * Normalizes ESLint `filePath` to a deterministic RFC 3986 relative URI (or `file://` URI
+ * when outside `cwd`), handling Windows drives, UNC shares, `..` segments, virtual
+ * `<text>`/`<input>` buffers, and literal `%` / `#` / `?` / space characters without pre-decoding.
+ */
+export function normalizeEslintArtifactUri(filePath: string, cwd: string): string {
+  const trimmed = (filePath ?? '').trim();
+  if (!trimmed || trimmed === '<text>' || trimmed === '<input>') {
+    return 'eslint-input';
+  }
+
+  const fileNorm = toPosixNormalized(trimmed);
+  const cwdNorm = toPosixNormalized(cwd || '/');
+
+  if (fileNorm.root === '') {
+    return encodePathSegments(fileNorm.path) || 'eslint-input';
+  }
+
+  if (fileNorm.root === cwdNorm.root) {
+    const rel = posix.relative(cwdNorm.path, fileNorm.path);
+    if (!rel || rel === '.') {
+      return encodePathSegments(posix.basename(fileNorm.path)) || 'eslint-input';
+    }
+    if (!rel.startsWith('..')) {
+      return encodePathSegments(rel);
+    }
+  }
+
+  // File resides outside `cwd` (or on a different Windows drive / UNC share): emit valid RFC 3986 `file://` URI
+  const encodedAbs = encodePathSegments(fileNorm.path);
+  if (fileNorm.root.startsWith('//')) {
+    return `file:${fileNorm.root}/${encodedAbs}`;
+  }
+  if (fileNorm.root.endsWith(':')) {
+    return `file:///${fileNorm.root}/${encodedAbs}`;
+  }
+  return `file:///${encodedAbs}`;
+}
+
+export function safeReadTextSource(filePath: string): string | undefined {
+  if (!filePath || filePath === '<text>' || filePath === '<input>' || !existsSync(filePath)) {
+    return undefined;
+  }
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > MAX_SOURCE_FILE_BYTES) return undefined;
+    const buf = readFileSync(filePath);
+    if (buf.includes(0)) return undefined; // Skip binary files containing NUL bytes
+    return buf.toString('utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildLineStarts(source: string): number[] {
   const starts = [0];
   for (let i = 0; i < source.length; i++) {
     if (source.charCodeAt(i) === 10) {
@@ -36,7 +133,8 @@ export function offsetToLineColumn(
   offset: number,
   sourceLength: number,
 ): { line: number; column: number } {
-  const clamped = Math.max(0, Math.min(offset, sourceLength));
+  const safeOffset = Number.isFinite(offset) ? Math.trunc(offset) : 0;
+  const clamped = Math.max(0, Math.min(safeOffset, sourceLength));
   let lo = 0;
   let hi = lineStarts.length - 1;
   while (lo <= hi) {
@@ -53,7 +151,11 @@ export function offsetToLineColumn(
   return { line: lineIdx + 1, column: clamped - lineStart + 1 };
 }
 
-function getSourceLine(source: string | undefined, lineStarts: readonly number[] | undefined, line1: number | undefined): string | undefined {
+function getSourceLine(
+  source: string | undefined,
+  lineStarts: readonly number[] | undefined,
+  line1: number | undefined,
+): string | undefined {
   if (!source || !lineStarts || !line1 || line1 < 1 || line1 > lineStarts.length) {
     return undefined;
   }
@@ -62,66 +164,107 @@ function getSourceLine(source: string | undefined, lineStarts: readonly number[]
   return source.slice(start, nextStart).replace(/\r?\n$/, '');
 }
 
-function convertFix(
+function editToSarifFix(
   uri: string,
-  fix: EslintEditInfo | undefined,
+  edit: EslintEditInfo,
+  descriptionText: string,
   source: string | undefined,
   lineStarts: readonly number[] | undefined,
-): SarifFix[] | undefined {
-  if (!fix) return undefined;
-  const [startOff, endOff] = fix.range;
+): SarifFix {
+  const [rawStart, rawEnd] = edit.range;
+  const safeStart = Number.isFinite(rawStart) ? Math.max(0, Math.trunc(rawStart)) : 0;
+  const safeEnd = Number.isFinite(rawEnd) ? Math.max(safeStart, Math.trunc(rawEnd)) : safeStart;
+
   if (source !== undefined && lineStarts !== undefined) {
-    const s = offsetToLineColumn(lineStarts, startOff, source.length);
-    const e = offsetToLineColumn(lineStarts, endOff, source.length);
-    return [
-      {
-        description: { text: 'Apply ESLint autofix' },
-        artifactChanges: [
-          {
-            artifactLocation: { uri },
-            replacements: [
-              {
-                deletedRegion: {
-                  startLine: s.line,
-                  startColumn: s.column,
-                  endLine: e.line,
-                  endColumn: e.column,
-                  charOffset: Math.max(0, startOff),
-                  charLength: Math.max(0, endOff - Math.max(0, startOff)),
-                },
-                insertedContent: { text: fix.text },
-              },
-            ],
-          },
-        ],
-      },
-    ];
-  }
-  return [
-    {
-      description: { text: 'Apply ESLint autofix' },
+    const s = offsetToLineColumn(lineStarts, safeStart, source.length);
+    const e = offsetToLineColumn(lineStarts, safeEnd, source.length);
+    return {
+      description: { text: descriptionText },
       artifactChanges: [
         {
           artifactLocation: { uri },
           replacements: [
             {
               deletedRegion: {
-                charOffset: Math.max(0, startOff),
-                charLength: Math.max(0, endOff - Math.max(0, startOff)),
+                startLine: s.line,
+                startColumn: s.column,
+                endLine: e.line,
+                endColumn: e.column,
+                charOffset: safeStart,
+                charLength: safeEnd - safeStart,
               },
-              insertedContent: { text: fix.text },
+              insertedContent: { text: edit.text },
             },
           ],
         },
       ],
-    },
-  ];
+    };
+  }
+  return {
+    description: { text: descriptionText },
+    artifactChanges: [
+      {
+        artifactLocation: { uri },
+        replacements: [
+          {
+            deletedRegion: {
+              charOffset: safeStart,
+              charLength: safeEnd - safeStart,
+            },
+            insertedContent: { text: edit.text },
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function convertFixesAndSuggestions(
+  uri: string,
+  fix: EslintEditInfo | undefined,
+  suggestions: readonly EslintSuggestionInfo[] | undefined,
+  source: string | undefined,
+  lineStarts: readonly number[] | undefined,
+): SarifFix[] | undefined {
+  const out: SarifFix[] = [];
+  if (fix && Array.isArray(fix.range) && fix.range.length >= 2) {
+    out.push(editToSarifFix(uri, fix, 'Apply ESLint autofix', source, lineStarts));
+  }
+  if (Array.isArray(suggestions)) {
+    for (const sug of suggestions) {
+      if (sug?.fix && Array.isArray(sug.fix.range) && sug.fix.range.length >= 2) {
+        out.push(editToSarifFix(uri, sug.fix, sug.desc || 'Apply ESLint suggestion', source, lineStarts));
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export function severityToSarifLevel(severity: 0 | 1 | 2, fatal?: boolean): SarifLevel {
   if (fatal || severity === 2) return 'error';
   if (severity === 1) return 'warning';
   return 'none';
+}
+
+function extractValidHttpHelpUri(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject relative or invalid URIs per OASIS SARIF 2.1.0 §3.49.12
+  }
+  return undefined;
+}
+
+function extractSecuritySeverity(meta: EslintRuleMetaData | undefined): string | undefined {
+  const raw = meta?.['security-severity'] ?? meta?.docs?.['security-severity'];
+  if (raw === undefined || raw === null) return undefined;
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num) || num < 0 || num > 10) return undefined;
+  return String(raw).trim();
 }
 
 export function ruleMetaToDescriptor(
@@ -136,19 +279,38 @@ export function ruleMetaToDescriptor(
   if (meta?.docs?.description) {
     desc.shortDescription = { text: meta.docs.description };
   }
-  if (meta?.docs?.url) {
-    desc.helpUri = meta.docs.url;
+  const helpUri = extractValidHttpHelpUri(meta?.docs?.url);
+  if (helpUri) {
+    desc.helpUri = helpUri;
   }
   const tags: string[] = [];
   if (meta?.type) tags.push(meta.type);
   if (meta?.docs?.category) tags.push(meta.docs.category);
-  if (tags.length > 0 || meta?.deprecated) {
+  const secSev = extractSecuritySeverity(meta);
+  if (tags.length > 0 || meta?.deprecated || secSev !== undefined) {
     desc.properties = {
       ...(tags.length > 0 ? { tags } : {}),
       ...(meta?.deprecated ? { deprecated: true } : {}),
+      ...(secSev !== undefined ? { 'security-severity': secSev } : {}),
     };
   }
   return desc;
+}
+
+export function lookupOwnRuleMeta(
+  rulesMeta: Record<string, EslintRuleMetaData | undefined> | undefined,
+  ruleId: string,
+): EslintRuleMetaData | undefined {
+  if (!rulesMeta || typeof rulesMeta !== 'object') return undefined;
+  return Object.hasOwn(rulesMeta, ruleId) ? rulesMeta[ruleId] : undefined;
+}
+
+export function resolveEffectiveRuleId(msg: EslintLintMessage): string {
+  return msg.ruleId ?? (msg.fatal ? PARSE_ERROR_RULE_ID : 'eslint/general');
+}
+
+function toValidPositiveInt(val: number | undefined): number | undefined {
+  return typeof val === 'number' && Number.isInteger(val) && val >= 1 ? val : undefined;
 }
 
 export function convertMessageToSarifResult(
@@ -159,15 +321,19 @@ export function convertMessageToSarifResult(
   lineStarts: readonly number[] | undefined,
   isSuppressedList: boolean,
 ): SarifResult {
-  const ruleId = msg.ruleId ?? (msg.fatal ? PARSE_ERROR_RULE_ID : 'eslint/general');
+  const ruleId = resolveEffectiveRuleId(msg);
   const level = severityToSarifLevel(msg.severity, msg.fatal);
-  const startLine = msg.line && msg.line >= 1 ? msg.line : undefined;
-  const startColumn = msg.column && msg.column >= 1 ? msg.column : undefined;
-  const endLine = msg.endLine && startLine && msg.endLine >= startLine ? msg.endLine : undefined;
+  const startLine = toValidPositiveInt(msg.line);
+  const startColumn = startLine !== undefined ? toValidPositiveInt(msg.column) : undefined;
+  const rawEndLine = toValidPositiveInt(msg.endLine);
+  const endLine = rawEndLine !== undefined && startLine !== undefined && rawEndLine >= startLine ? rawEndLine : undefined;
   const sameLine = !endLine || !startLine || endLine === startLine;
+  const rawEndCol = toValidPositiveInt(msg.endColumn);
   const endColumn =
-    msg.endColumn && msg.endColumn >= 1 && (!sameLine || !startColumn || msg.endColumn >= startColumn)
-      ? msg.endColumn
+    startLine !== undefined &&
+    rawEndCol !== undefined &&
+    (!sameLine || !startColumn || rawEndCol >= startColumn)
+      ? rawEndCol
       : undefined;
 
   const lineSnippet = getSourceLine(source, lineStarts, startLine);
@@ -185,7 +351,7 @@ export function convertMessageToSarifResult(
     suppressions = [{ kind: 'inSource', status: 'accepted' }];
   }
 
-  const fixes = convertFix(uri, msg.fix, source, lineStarts);
+  const fixes = convertFixesAndSuggestions(uri, msg.fix, msg.suggestions, source, lineStarts);
 
   const result: SarifResult = {
     ruleId,
@@ -237,28 +403,24 @@ export function buildSarifFromEslint(
     if (existing !== undefined) return existing;
     const idx = rulesMap.size;
     ruleIndexMap.set(ruleId, idx);
-    rulesMap.set(ruleId, ruleMetaToDescriptor(ruleId, options.rulesMeta?.[ruleId], level));
+    rulesMap.set(ruleId, ruleMetaToDescriptor(ruleId, lookupOwnRuleMeta(options.rulesMeta, ruleId), level));
     return idx;
   };
 
   for (const fileRes of results) {
-    const uri = normalizeArtifactUri(fileRes.filePath, cwd);
+    const uri = normalizeEslintArtifactUri(fileRes.filePath, cwd);
     let resolvedSource = fileRes.source;
     if (!embedSnippets) {
       resolvedSource = undefined;
-    } else if (resolvedSource === undefined && (options.readSourceFromDisk ?? true) && fileRes.filePath && existsSync(fileRes.filePath)) {
-      try {
-        resolvedSource = readFileSync(fileRes.filePath, 'utf8');
-      } catch {
-        resolvedSource = undefined;
-      }
+    } else if (resolvedSource === undefined && (options.readSourceFromDisk ?? true)) {
+      resolvedSource = safeReadTextSource(fileRes.filePath);
     }
     const lineStarts = resolvedSource !== undefined ? buildLineStarts(resolvedSource) : undefined;
     if ((fileRes.fatalErrorCount ?? 0) > 0) hasFatal = true;
 
     for (const msg of fileRes.messages) {
       if (msg.fatal) hasFatal = true;
-      const ruleId = msg.ruleId ?? (msg.fatal ? PARSE_ERROR_RULE_ID : 'eslint/general');
+      const ruleId = resolveEffectiveRuleId(msg);
       const level = severityToSarifLevel(msg.severity, msg.fatal);
       const rIdx = ensureRule(ruleId, level);
       sarifResults.push(convertMessageToSarifResult(msg, uri, rIdx, resolvedSource, lineStarts, false));
@@ -266,7 +428,7 @@ export function buildSarifFromEslint(
 
     if (includeSuppressed && fileRes.suppressedMessages) {
       for (const msg of fileRes.suppressedMessages) {
-        const ruleId = msg.ruleId ?? 'eslint/general';
+        const ruleId = resolveEffectiveRuleId(msg);
         const level = severityToSarifLevel(msg.severity, msg.fatal);
         const rIdx = ensureRule(ruleId, level);
         sarifResults.push(convertMessageToSarifResult(msg, uri, rIdx, resolvedSource, lineStarts, true));
@@ -294,10 +456,6 @@ export function buildSarifFromEslint(
   };
 }
 
-/**
- * Default export matching ESLint v8, v9, and v10 Formatter signature:
- * `formatter(results, context)` -> SARIF JSON string.
- */
 export function renderEslintSarifStepSummary(log: SarifLog): string {
   const run = log.runs[0];
   const results = run?.results ?? [];
@@ -315,6 +473,10 @@ export function renderEslintSarifStepSummary(log: SarifLog): string {
   ].join('\n');
 }
 
+/**
+ * Default export matching ESLint v8, v9, and v10 Formatter signature:
+ * `formatter(results, context)` -> SARIF JSON string.
+ */
 export default function eslintSarifFormatter(
   results: readonly EslintLintResult[],
   context?: EslintFormatterContext,

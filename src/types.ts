@@ -3,6 +3,12 @@ export interface EslintEditInfo {
   text: string;
 }
 
+export interface EslintSuggestionInfo {
+  desc: string;
+  messageId?: string;
+  fix: EslintEditInfo;
+}
+
 export interface EslintSuppressionInfo {
   kind: string;
   justification: string;
@@ -20,6 +26,7 @@ export interface EslintLintMessage {
   messageId?: string;
   fatal?: boolean;
   fix?: EslintEditInfo;
+  suggestions?: EslintSuggestionInfo[];
   suppressions?: EslintSuppressionInfo[];
 }
 
@@ -42,8 +49,10 @@ export interface EslintRuleMetaData {
     category?: string;
     recommended?: boolean | string;
     url?: string;
+    'security-severity'?: string | number;
   };
   deprecated?: boolean;
+  'security-severity'?: string | number;
 }
 
 export interface EslintFormatterContext {
@@ -56,7 +65,7 @@ export interface FormatSarifOptions extends EslintFormatterContext {
   toolVersion?: string;
   informationUri?: string;
   includeSuppressed?: boolean;
-  /** Lazily read source files from disk when ESLint omits `result.source` so fingerprints stay line-shift-stable. */
+  /** Lazily read UTF-8 text source files from disk when ESLint omits `result.source` so fingerprints stay line-shift-stable. */
   readSourceFromDisk?: boolean;
   pretty?: boolean;
 }
