@@ -1,6 +1,6 @@
 # eslint-sarif-next
 
-Streaming OASIS SARIF 2.1.0 formatter for ESLint v8, v9, and v10 (drop-in replacement for archived `@microsoft/eslint-formatter-sarif`).
+Streaming OASIS SARIF 2.1.0 formatter for ESLint v8, v9, and v10 (drop-in replacement for `@microsoft/eslint-formatter-sarif`, unreleased on npm since `v3.1.0` in April 2024).
 
 ## Install
 - `npm install -D eslint-sarif-next`
